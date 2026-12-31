@@ -6,7 +6,7 @@ Replace the slow official app with a web page that runs in Chrome on Android (an
 
 The core problem is sync. The user only walks to the compost occasionally, and a full download takes so long that they leave or lose the connection. The page must make a short visit enough.
 
-Nothing has been built yet.
+Built: `index.html` (the page) and `test.html` (device tests). See "Results from the device" below, which overrides earlier sections where they differ.
 
 ## Inputs
 
@@ -88,6 +88,19 @@ Do not present compost advice as more certain than the sensors allow. Gas values
 2. How many records per second arrive when each request waits for its reply?
 3. Do the missing indices come back when requested again?
 4. Which service or name does it advertise? `web-tool.html` uses `acceptAllDevices`, so a filtered picker is unproven for this unit.
+
+## Results from the device
+
+One run of `test.html` on 2026-12-31, from a Mac in Chrome, firmware `00030004`. Android and weak signal are untested.
+
+- One request at a time: 40 of 40 timed requests arrived, median 90 ms, about 5 notifications each.
+- Four overlapping requests: 16 of 20 arrived, and slower. Do not overlap.
+- `;QM a,b` does return more than one record, but in the one two-record try the start of the second was lost. Larger batches were not tried. The page asks for one at a time.
+- All 135 missing and all 6 incomplete records came back complete, so they had been lost in transfer.
+- A picker filtered by the name prefix `MONTY` works. The service filter was not tried.
+- Record replies start `;RR`. The device itself sends `si7021_rh` twice, both 0, so the raw JSON holds no SHTC3 humidity.
+
+Decisions since: the user does not need the old records, so there is no CSV import, and the first sync fetches only the current run.
 
 ## Hosting
 

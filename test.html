@@ -334,11 +334,12 @@ async function batches(lo, hi) {
     const both = [...r.got].filter(([i]) => before[i]);
     const differ = both.filter(([i, line]) => before[i] !== line).length;
     result(`Batch of ${n}`, describe(r, n) + (both.length ? `; ${both.length - differ} of ${both.length} identical to the same record fetched earlier` : ''));
-    if (r.got.size < 2) break;
+    // Pieces of further records count: loss in transit is not a refusal to batch.
+    if (r.got.size < 2 && !r.damaged.length && !r.texts.some(x => x.includes('":'))) break;
     works = true;
     if (r.got.size < n) say(`batch missed: ${range(a, b).filter(i => !r.got.has(i)).slice(0, 60).join(' ')}`);
   }
-  result('Batch verdict', works ? 'one request can return several records' : 'only one record or none came back, so batches do not work in this form');
+  result('Batch verdict', works ? 'one request can return several records; see above for how many arrived intact' : 'only one record or none came back, so batches do not work in this form');
 }
 async function overlapped(ids) {
   status('Overlapped requests');

@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HallMonitor</title>
+<meta name="theme-color" content="#23603f">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#151a17);--ink:light-dark(#17201b,#e9efe9);--soft:light-dark(#eaf1eb,#222b25);--mute:light-dark(#526057,#a5b3a9);--line:light-dark(#dbe3dc,#323d36);--go:light-dark(#23603f,#8fd0a6);--goink:light-dark(#fff,#10231a);--bad:light-dark(#a32a1c,#ff9c8c);--temp:light-dark(#eb6834,#d95926);--rh:light-dark(#2a78d6,#3987e5)}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.45 system-ui,sans-serif}
+main{max-width:860px;margin:auto;padding:16px 16px 48px}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px}
+h1{font-size:20px;margin:0}
+h2{font-size:17px;margin:22px 0 2px}
+p{margin:0}
+.mute{color:var(--mute);font-size:15px}
+button,select{font:inherit;font-weight:600;min-height:44px;padding:6px 14px;border:1px solid var(--line);border-radius:8px;background:transparent;color:var(--ink);cursor:pointer}
+button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:3px solid var(--go);outline-offset:2px}
+#sync{width:100%;min-height:60px;font-size:20px;background:var(--go);color:var(--goink);border:0;margin:14px 0 8px}
+#status{min-height:1.45em}
+#status.bad{color:var(--bad);font-weight:600}
+progress{width:100%;height:10px;accent-color:var(--go)}
+#hero{margin-top:18px}
+#temp{font-size:72px;line-height:1;font-weight:700;letter-spacing:-.02em}
+#facts{display:flex;flex-wrap:wrap;gap:8px 28px;margin:12px 0 0}
+#facts div{display:flex;flex-direction:column-reverse}
+#facts dt{color:var(--mute);font-size:15px}
+#facts dd{margin:0;font-size:22px;font-weight:600}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin-top:22px}
+.seg{display:flex}
+.seg button{border-radius:0;margin-left:-1px;padding:6px 12px}
+.seg button:first-child{border-radius:8px 0 0 8px;margin:0}
+.seg button:last-child{border-radius:0 8px 8px 0}
+.seg button[aria-pressed=true]{background:var(--soft);box-shadow:inset 0 -3px var(--go)}
+svg{display:block;width:100%;height:190px;touch-action:pan-y;user-select:none;-webkit-user-select:none}
+svg text{font-size:13px;fill:var(--mute)}
+#readout{min-height:1.45em;font-variant-numeric:tabular-nums;margin-top:14px}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:8px 4px;border-bottom:1px solid var(--line)}
+th:first-child,td:first-child{text-align:left;white-space:nowrap}
+th{font-size:14px;color:var(--mute)}
+details{margin-top:22px}
+summary{font-weight:600;padding:10px 0;cursor:pointer}
+</style>
+</head>
+<body>
+<main>
+<header><h1>HallMonitor</h1><button id="unit" aria-label="Switch temperature unit"></button></header>
+<button id="sync">Sync with Monty</button>
+<progress id="bar" hidden></progress>
+<p id="status" role="status"></p>
+
+<section id="empty" hidden><p class="mute">No readings yet. Stand near the Monty and tap Sync.</p></section>
+
+<div id="view" hidden>
+<section id="hero">
+<div id="temp"></div>
+<p id="when" class="mute"></p>
+<dl id="facts"></dl>
+</section>
+<div class="row">
+<div class="seg" id="ranges" role="group" aria-label="Time range"></div>
+<select id="run" aria-label="Which run" hidden></select>
+</div>
+<p id="readout" class="mute"></p>
+<h2 id="tempTitle">Temperature</h2>
+<svg id="tempChart" tabindex="0" role="img" aria-label="Temperature over time. The daily table below has the values."></svg>
+<h2>Humidity</h2>
+<svg id="rhChart" tabindex="0" role="img" aria-label="Humidity over time. The daily table below has the values."></svg>
+<p id="warmNote" class="mute" hidden>Shaded: on the charger or cooling after it. The charger warms the sensors, so these readings do not show the compost. They are left out of the daily table.</p>
+<details id="daily"><summary>Daily figures</summary>
+<table><thead><tr><th>Day</th><th>Low</th><th>Average</th><th>High</th><th>Humidity</th></tr></thead><tbody></tbody></table>
+</details>
+<details><summary>About these readings</summary>
+<p class="mute">The Monty has no calendar. Times are worked out from when it was synced, and can be off by a few minutes. Humidity of 100% is as high as the sensor reads, so it can hide how wet the pile is. Gas readings are saved but not shown, because that sensor looks faulty. A battery level of 0% does not mean it has stopped: it once kept logging for over 8 days.</p>
+</details>
+<div class="row"><button id="csv">Export CSV</button></div>
+</div>
+</main>
+<script src="monty.js"></script>
+<script src="data.js"></script>
+<script>
+{
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const HOUR = 3600e3, DAY = 24 * HOUR;
+const RANGES = [['24 h', DAY], ['7 days', 7 * DAY], ['30 days', 30 * DAY], ['All', Infinity]];
+const prefs = { unit: /-(US|LR|KY|BS|BZ|PW|FM|MH)\b/.test(navigator.language) ? 'F' : 'C', range: 1 };
+try { Object.assign(prefs, JSON.parse(localStorage.getItem('prefs'))); } catch (e) { /* defaults */ }
+const savePrefs = () => { try { localStorage.setItem('prefs', JSON.stringify(prefs)); } catch (e) { /* optional */ } };
+
+let store, link = null, syncing = false, stopping = false;
+let runs = [], shown = [], choice = 'dated', cursor = null, charts = [];
+
+const deg = c => prefs.unit === 'F' ? c * 9 / 5 + 32 : c;
+const showTemp = (c, digits = 0) => `${deg(c).toFixed(digits)}°${prefs.unit}`;
+const clock = t => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const day = t => new Date(t).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+const ago = ms => ms < 90 * 60e3 ? `${Math.max(0, Math.round(ms / 60e3))} min ago` : ms < 36 * HOUR ? `${Math.round(ms / HOUR)} h ago` : `${Math.round(ms / DAY)} days ago`;
+const span = ms => ms < 90e3 ? `${Math.max(1, Math.ceil(ms / 1000))} s` : `${Math.ceil(ms / 60e3)} min`;
+
+function status(text, bad = false) { $('status').textContent = text; $('status').classList.toggle('bad', bad); }
+
+/* ---- Sync ---- */
+async function sync() {
+  if (syncing) { stopping = true; link?.close(); return; }
+  if (!link) {
+    try {
+      link = new MontyLink(await MontyLink.pick());
+    } catch (e) {
+      status(e.name === 'NotFoundError' ? 'No Monty chosen. Move closer and try again.' : `Bluetooth is not available: ${e.message}`, true);
+      return;
+    }
+  }
+  syncing = true; stopping = false;
+  $('sync').textContent = 'Stop';
+  let lock = null, total = 0, misses = 0, ok = false, lastError = null;
+  const relock = async () => { try { if (document.visibilityState === 'visible') lock = await navigator.wakeLock?.request('screen'); } catch (e) { /* optional */ } };
+  document.addEventListener('visibilitychange', relock);
+  await relock();
+  navigator.storage?.persist?.().catch(() => {});
+  status('Connecting…');
+  let drawn = 0;
+  while (!stopping && !ok && misses < 8) {
+    let here = 0;
+    try {
+      await link.open();
+      misses = 0;
+      const n = await syncOnce(link, store, link.device.name, p => {
+        here = p.got;
+        const all = total + here + p.left;
+        $('bar').hidden = false; $('bar').max = all; $('bar').value = total + here;
+        status(`${p.left} to go${p.ms ? `, about ${span(p.left * p.ms)}` : ''}. Newest first; each one is saved as it arrives.`);
+        if (Date.now() - drawn > 3000) { drawn = Date.now(); refresh(); }
+      });
+      total += n; ok = true;
+    } catch (e) {
+      total += here; lastError = e;
+      if (stopping) break;
+      if (e.name === 'QuotaExceededError') break;
+      misses = here ? 1 : misses + 1;
+      status(`${e.message}. Trying again…`, true);
+      await sleep(Math.min(500 * misses, 3000));
+    }
+  }
+  link.close();
+  document.removeEventListener('visibilitychange', relock);
+  lock?.release().catch(() => {});
+  $('bar').hidden = true;
+  await refresh();
+  const saved = total === 1 ? '1 new reading saved' : `${total} new readings saved`;
+  if (ok) status(total ? `Up to date. ${saved}.` : 'Up to date. Nothing new; the Monty records every 15 minutes.');
+  else if (stopping) status(`Stopped. ${saved}. The next sync picks up the rest.`);
+  else status(`${lastError.message}. ${saved}. Move closer and tap Sync to continue.`, true);
+  syncing = false;
+  $('sync').textContent = 'Sync with Monty';
+}
+
+/* ---- Showing ---- */
+async function refresh() {
+  const logs = await store.logs();
+  const log = logs.sort((a, b) => (a.anchors.at(-1)?.at ?? 0) - (b.anchors.at(-1)?.at ?? 0)).at(-1);
+  runs = log ? buildRuns(await store.records(log.log), log.anchors) : [];
+  $('empty').hidden = runs.length > 0;
+  $('view').hidden = !runs.length;
+  if (!syncing && log?.synced && !$('status').textContent) status(`Last synced ${ago(Date.now() - log.synced)}.`);
+  if (runs.length) draw();
+}
+
+function draw() {
+  const dated = runs.filter(r => r.start !== undefined), loose = runs.filter(r => r.start === undefined);
+  if (!dated.length && choice === 'dated') choice = String(runs.indexOf(loose.at(-1)));
+  $('run').hidden = !loose.length;
+  $('run').replaceChildren(...[...(dated.length ? [['dated', 'With dates']] : []), ...loose.map(r => [String(runs.indexOf(r)), `Undated run, ${(r.points.length / 96).toFixed(1)} days`])].map(([v, t]) => new Option(t, v, false, v === choice)));
+
+  /* Headline: always the newest reading. */
+  const run = runs.at(-1), p = run.points.at(-1);
+  $('temp').textContent = showTemp(p.temp);
+  $('when').textContent = (p.at ? `Read about ${clock(p.at)}, ${ago(Date.now() - p.at)}` : 'Newest reading, time unknown')
+    + (p.warm ? '. Warmed by charging, so not the compost.' : '');
+  const before = run.points.find(q => q.index === p.index - 96);
+  const facts = [['Humidity', p.rh >= 99.9 ? '100% (sensor limit)' : `${p.rh.toFixed(0)}%`], ['Battery', `${p.batt}%`]];
+  if (before && !before.warm && !p.warm) {
+    const d = Math.round(deg(p.temp)) - Math.round(deg(before.temp));
+    facts.unshift(['Since a day earlier', d ? `${d > 0 ? 'Up' : 'Down'} ${Math.abs(d)}°` : 'No change']);
+  }
+  $('facts').replaceChildren(...facts.map(([k, v]) => {
+    const box = document.createElement('div'), dt = document.createElement('dt'), dd = document.createElement('dd');
+    dt.textContent = k; dd.textContent = v; box.append(dt, dd); return box;
+  }));
+
+  $('unit').textContent = prefs.unit === 'F' ? 'Show °C' : 'Show °F';
+  $('ranges').replaceChildren(...RANGES.map(([t], i) => {
+    const b = document.createElement('button');
+    b.textContent = t; b.setAttribute('aria-pressed', i === prefs.range);
+    b.onclick = () => { prefs.range = i; savePrefs(); draw(); $('ranges').children[i].focus(); };
+    return b;
+  }));
+
+  /* x is a wall-clock time, or for an undated run the time since power-on. */
+  const isDated = choice === 'dated';
+  let pts = isDated ? dated.flatMap(r => r.points.map(q => ({ ...q, x: q.at }))) : runs[+choice].points.map(q => ({ ...q, x: q.s * 1000 }));
+  pts.sort((a, b) => a.x - b.x);
+  const end = pts.at(-1).x, start = Math.max(pts[0].x, end - RANGES[prefs.range][1]);
+  shown = pts.filter(q => q.x >= start);
+  cursor = null;
+  $('tempTitle').textContent = `Temperature, °${prefs.unit}`;
+  const ticks = timeTicks(start, end, isDated);
+  charts = [
+    chart($('tempChart'), q => deg(q.temp), 'var(--temp)', null, '°', start, end, ticks),
+    chart($('rhChart'), q => q.rh, 'var(--rh)', [0, 100], '%', start, end, ticks),
+  ];
+  $('warmNote').hidden = !shown.some(q => q.warm);
+  point(null);
+  daily(isDated);
+}
+
+function timeTicks(a, b, isDated) {
+  const out = [], room = Math.max(2, Math.floor($('view').clientWidth / 90));
+  if (b - a <= 36 * HOUR) {
+    const step = [1, 2, 3, 6, 12].find(h => (b - a) / (h * HOUR) <= room) ?? 12;
+    const d = new Date(a); if (isDated) d.setMinutes(0, 0, 0);
+    if (isDated) for (d.setHours(Math.ceil(d.getHours() / step) * step); +d <= b; d.setHours(d.getHours() + step)) out.push([+d, new Date(d).toLocaleTimeString([], { hour: 'numeric' })]);
+    else for (let t = Math.ceil(a / HOUR / step) * step; t * HOUR <= b; t += step) out.push([t * HOUR, `${t} h`]);
+  } else {
+    const step = [1, 2, 3, 4, 7, 10, 14, 21, 28].find(n => (b - a) / (n * DAY) <= room) ?? 56;
+    if (isDated) for (const d = new Date(new Date(a).setHours(24, 0, 0, 0)); +d <= b; d.setDate(d.getDate() + step)) out.push([+d, new Date(d).toLocaleDateString([], { month: 'short', day: 'numeric' })]);
+    else for (let t = Math.ceil(a / DAY); t * DAY <= b; t += step) out.push([t * DAY, `Day ${t + 1}`]);
+  }
+  return out.filter(([t]) => t >= a);
+}
+
+const NS = 'http://www.w3.org/2000/svg';
+function el(name, attrs, text) {
+  const e = document.createElementNS(NS, name);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function chart(svg, get, color, fixed, unit, x0, x1, ticks) {
+  const W = svg.clientWidth, H = svg.clientHeight, L = 40, R = 10, T = 10, B = 26;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  let lo, hi, step;
+  if (fixed) { [lo, hi] = fixed; step = 50; }
+  else {
+    const v = shown.map(get); let a = Math.min(...v), b = Math.max(...v);
+    const grow = Math.max(0, 8 - (b - a)) / 2; a -= grow; b += grow; // do not magnify noise
+    step = [2, 5, 10, 20, 50].find(s => (b - a) / s <= 4) ?? 100;
+    lo = Math.floor(a / step) * step; hi = Math.ceil(b / step) * step;
+  }
+  const x = t => L + (x1 > x0 ? (t - x0) / (x1 - x0) : .5) * (W - L - R), y = v => T + (hi - v) / (hi - lo) * (H - T - B);
+  const out = [];
+  for (let i = 0; i < shown.length; i++) if (shown[i].warm) {
+    let j = i; while (shown[j + 1]?.warm && shown[j + 1].x - shown[j].x < 6 * HOUR) j++;
+    out.push(el('rect', { x: x(shown[i].x), y: T, width: Math.max(2, x(shown[j].x) - x(shown[i].x)), height: H - T - B, fill: 'var(--soft)' }));
+    i = j;
+  }
+  for (let v = lo; v <= hi + 1e-9; v += step) out.push(
+    el('line', { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: 'var(--line)' }),
+    el('text', { x: L - 6, y: y(v) + 4, 'text-anchor': 'end' }, `${v}${unit}`));
+  let edge = -Infinity;
+  for (const [t, label] of ticks) {
+    const half = label.length * 3.7, px = Math.min(Math.max(x(t), half), W - half);
+    if (px - half < edge + 8) continue;
+    edge = px + half;
+    out.push(el('text', { x: px, y: H - 6, 'text-anchor': 'middle' }, label));
+  }
+  let d = '', prev = null;
+  // With more readings than pixels, keep each pixel column's low and high.
+  let line = shown;
+  if (shown.length > 2 * (W - L - R)) {
+    const cols = new Map();
+    for (const q of shown) { const c = Math.round(x(q.x)), m = cols.get(c); if (!m) cols.set(c, [q, q]); else { if (get(q) < get(m[0])) m[0] = q; if (get(q) > get(m[1])) m[1] = q; } }
+    line = [...cols.values()].flatMap(([a, b]) => a === b ? [a] : [a, b].sort((p, q) => p.x - q.x));
+  }
+  const gap = Math.max(50 * 60e3, 2.5 * (x1 - x0) / (W - L - R));
+  for (const q of line) { d += `${!prev || q.x - prev.x > gap ? 'M' : 'L'}${x(q.x).toFixed(1)} ${y(get(q)).toFixed(1)}`; prev = q; }
+  out.push(el('path', { d, fill: 'none', stroke: color, 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
+  const hair = el('line', { y1: T, y2: H - B, stroke: 'var(--mute)', visibility: 'hidden' });
+  const dot = el('circle', { r: 5, fill: color, stroke: 'var(--bg)', 'stroke-width': 2, visibility: 'hidden' });
+  svg.replaceChildren(...out, hair, dot);
+  return {
+    at: px => x0 + (px - L) / (W - L - R) * (x1 - x0),
+    mark(q) {
+      for (const e of [hair, dot]) e.setAttribute('visibility', q ? 'visible' : 'hidden');
+      if (!q) return;
+      hair.setAttribute('x1', x(q.x)); hair.setAttribute('x2', x(q.x));
+      dot.setAttribute('cx', x(q.x)); dot.setAttribute('cy', y(get(q)));
+    },
+  };
+}
+function point(i) {
+  cursor = i;
+  const q = i === null ? null : shown[i];
+  charts.forEach(c => c.mark(q));
+  $('readout').textContent = q
+    ? `${showTemp(q.temp, 1)}, ${q.rh.toFixed(0)}% at ${choice === 'dated' ? `about ${day(q.x)}, ${clock(q.x)}` : `day ${Math.floor(q.x / DAY) + 1}, hour ${Math.floor(q.x % DAY / HOUR)}`}${q.warm ? ' (warmed by charging)' : ''}`
+    : 'Touch a chart to read a value.';
+}
+for (const [n, id] of ['tempChart', 'rhChart'].entries()) {
+  const svg = $(id);
+  const move = e => {
+    const t = charts[n].at(e.clientX - svg.getBoundingClientRect().left);
+    let a = 0, b = shown.length - 1;
+    while (b - a > 1) { const m = (a + b) >> 1; if (shown[m].x < t) a = m; else b = m; }
+    point(Math.abs(shown[a].x - t) < Math.abs(shown[b].x - t) ? a : b);
+  };
+  svg.addEventListener('pointerdown', move);
+  svg.addEventListener('pointermove', move);
+  svg.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') point(null); });
+  svg.addEventListener('keydown', e => {
+    const d = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    if (!d) return;
+    e.preventDefault();
+    point(Math.min(shown.length - 1, Math.max(0, (cursor ?? shown.length) + d)));
+  });
+}
+
+function daily(isDated) {
+  const groups = new Map();
+  for (const q of shown) if (!q.warm) {
+    const k = isDated ? new Date(q.x).toDateString() : Math.floor(q.x / DAY);
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(q);
+  }
+  const mean = a => a.reduce((s, v) => s + v, 0) / a.length;
+  $('daily').querySelector('tbody').replaceChildren(...[...groups].reverse().map(([k, g]) => {
+    const t = g.map(q => q.temp), tr = document.createElement('tr');
+    for (const v of [isDated ? day(g[0].x) : `Day ${k + 1}`, ...[Math.min(...t), mean(t), Math.max(...t)].map(c => `${deg(c).toFixed(0)}°`), `${mean(g.map(q => q.rh)).toFixed(0)}%`]) tr.insertCell().textContent = v;
+    return tr;
+  }));
+}
+
+function exportCsv() {
+  const rows = [['index', 'run', 'estimated_time', 'time_error_minutes', 'seconds_since_power_on', 'temperature_c', 'humidity_percent', 'battery_percent', 'warmed_by_charging']];
+  runs.forEach((r, n) => r.points.forEach(p => rows.push([p.index, n + 1, p.at ? new Date(p.at).toISOString() : '', p.at ? (r.error / 60e3).toFixed(1) : '', p.s, p.temp.toFixed(2), p.rh.toFixed(2), p.batt, p.warm ? 1 : 0])));
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([rows.map(r => r.join(',')).join('\r\n') + '\r\n'], { type: 'text/csv' }));
+  a.download = 'compost-readings.csv';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
+/* ---- Start ---- */
+$('sync').onclick = sync;
+$('csv').onclick = exportCsv;
+$('unit').onclick = () => { prefs.unit = prefs.unit === 'F' ? 'C' : 'F'; savePrefs(); if (runs.length) draw(); else $('unit').textContent = prefs.unit === 'F' ? 'Show °C' : 'Show °F'; };
+$('unit').textContent = prefs.unit === 'F' ? 'Show °C' : 'Show °F';
+$('run').onchange = e => { choice = e.target.value; draw(); };
+let width = innerWidth;
+addEventListener('resize', () => { if (innerWidth !== width) { width = innerWidth; if (runs.length) draw(); } });
+if (!navigator.bluetooth) {
+  $('sync').disabled = true;
+  status('This browser cannot reach the Monty. Use Chrome on Android or a Mac.', true);
+}
+Store.open().then(async s => { store = s; await refresh(); }).catch(e => { $('sync').disabled = true; status(`Readings cannot be saved in this browser: ${e.message}`, true); });
+if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+</script>
+</body>
+</html>

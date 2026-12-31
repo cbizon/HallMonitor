@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monty device test</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#151a17);--ink:light-dark(#17201b,#e9efe9);--soft:light-dark(#eaf1eb,#222b25);--mute:light-dark(#526057,#a5b3a9);--go:light-dark(#23603f,#8fd0a6);--goink:light-dark(#fff,#10231a);--bad:light-dark(#a32a1c,#ff9c8c)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.5 system-ui,sans-serif}
+main{max-width:680px;margin:auto;padding:20px 16px 48px}
+h1{font-size:30px;line-height:1.1;margin:0 0 8px}
+h2{font-size:20px;margin:28px 0 6px}
+p{margin:0 0 12px}
+.mute{color:var(--mute);font-size:15px}
+.row{display:flex;flex-wrap:wrap;gap:10px;margin:10px 0}
+button{font:inherit;font-weight:600;min-height:48px;padding:8px 16px;border:2px solid var(--go);border-radius:8px;background:transparent;color:var(--go);cursor:pointer}
+button.main{background:var(--go);color:var(--goink)}
+button:disabled{opacity:.4;cursor:default}
+button:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+#status{position:sticky;top:0;background:var(--soft);padding:10px 14px;border-radius:8px;font-weight:600;overflow-wrap:anywhere}
+#status.bad{color:var(--bad)}
+dl{margin:0}
+dt{font-weight:600;margin-top:12px}
+dd{margin:2px 0 0;overflow-wrap:anywhere}
+pre{background:var(--soft);padding:12px;border-radius:8px;font-size:13px;line-height:1.45;max-height:50vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+<h1>Monty device test</h1>
+<p>Measures how your Monty sends its history, so the real page can sync fast. It only reads. It cannot reboot or reset the device.</p>
+<div id="status" role="status">Not connected</div>
+
+<h2>1. Connect</h2>
+<p>Try "By name" first. If Monty is not in the list, cancel and try the next button. Which ones work is part of the test.</p>
+<div class="row">
+<button id="byName" class="main">By name</button>
+<button id="byService">By service</button>
+<button id="byAll">Show all devices</button>
+<button id="again" disabled>Reconnect</button>
+</div>
+
+<h2>2. Run the tests</h2>
+<p>Stay near the Monty and keep this page on screen.</p>
+<div class="row">
+<button id="run" class="main" disabled>Run tests</button>
+<button id="stop" disabled>Stop</button>
+</div>
+<dl id="results"></dl>
+
+<h2>3. Send back the log</h2>
+<div class="row">
+<button id="copy" class="main">Copy log</button>
+<button id="saveLog">Save log</button>
+<button id="saveRecords">Save records</button>
+<button id="clear">Clear</button>
+</div>
+<p class="mute">The log contains the device name and a few sample readings. "Save records" keeps every record fetched, including any that were missing from your earlier export.</p>
+<pre id="log" tabindex="0" aria-label="Log"></pre>
+</main>
+<script>
+{
+const SERVICE = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+const WRITE = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+const NOTIFY = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+
+// Only these may ever be sent. ;CF is a factory reset and ;CR a reboot.
+const ALLOWED = /^;(QA|QP|QS|QV|QR \d+|QM \d+,\d+)$/;
+
+// Index ranges absent from the 2026-12-31 export.
+const GAPS = [[12492,12493],[12786,12788],[12913,12914],[13066,13069],[13332,13334],[13584,13585],[13823,13825],[14021,14060],[14062,14063],[14296,14298],[14521,14524],[14643,14644],[14724,14726],[14895,14896],[14918,14919],[15100,15101],[15275,15277],[15433,15434],[15616,15618],[15750,15751],[15849,15891],[15911,15913]];
+// Indices present in that export but with fields missing.
+const PARTIAL = [12494,13203,13586,14064,15435,15603];
+const EXPORT_RANGE = [12411, 16050];
+
+// Fields web-tool.html exports. A record lacking any of them is counted as damaged.
+const FIELDS = ['time_s','index','batt_level','bme680_temp','bme680_rh','bme680_bp','bme680_gas_adc','bme680_gas_iaq','ntc_temp','si7021_temp','si7021_rh','shtc3_temp','sgpc3_gas_adc','sgpc3_gas_etvoc'];
+
+const QUIET_MS = 3000;       // no data for this long means the reply is over or lost
+const UNTERMINATED_MS = 1500; // treat text without \r\n as a whole reply after this
+const MISSING_BUDGET_MS = 180000;
+const STORE = 'monty-test-v1';
+
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const now = () => performance.now();
+
+let log = [], records = {}, results = [];
+let device = null, writeChar = null, writeMode = null, connected = false;
+let running = false, stopping = false, rx = null, buffer = '', idleTimer = 0;
+const seenSizes = {};
+
+function persist() {
+  try { localStorage.setItem(STORE, JSON.stringify({ log, records, results })); } catch (e) { /* storage is a convenience */ }
+}
+function say(text) {
+  log.push(new Date().toISOString().slice(11, 23) + ' ' + text);
+  $('log').textContent = log.join('\n');
+  $('log').scrollTop = $('log').scrollHeight;
+}
+function status(text, bad = false) {
+  $('status').textContent = text;
+  $('status').classList.toggle('bad', bad);
+}
+function drawResults() {
+  $('results').replaceChildren(...results.flatMap(([k, v]) => {
+    const dt = document.createElement('dt'), dd = document.createElement('dd');
+    dt.textContent = k; dd.textContent = v;
+    return [dt, dd];
+  }));
+}
+function result(name, text) {
+  results.push([name, text]);
+  say(`RESULT ${name}: ${text}`);
+  drawResults();
+  persist();
+}
+function buttons() {
+  const can = !!navigator.bluetooth && !running;
+  for (const id of ['byName', 'byService', 'byAll']) $(id).disabled = !can || connected;
+  $('again').disabled = !can || connected || !device;
+  $('run').disabled = !can || !connected;
+  $('stop').disabled = !running;
+  $('clear').disabled = running;
+}
+
+/* Receiving: notifications are joined and split on \r\n. */
+function onNotify(event) {
+  const v = event.target.value;
+  const text = new TextDecoder().decode(v);
+  seenSizes[v.byteLength] = (seenSizes[v.byteLength] || 0) + 1;
+  if (rx) { rx.chunks++; rx.bytes += v.byteLength; rx.activity = now(); rx.first ??= now(); }
+  buffer += text;
+  const lines = buffer.split('\r\n');
+  buffer = lines.pop();
+  lines.forEach(line => onLine(line, true));
+  clearTimeout(idleTimer);
+  if (buffer) idleTimer = setTimeout(() => {
+    const rest = buffer; buffer = '';
+    onLine(rest, false);
+  }, UNTERMINATED_MS);
+}
+function onLine(line, terminated) {
+  if (!line.trim()) return;
+  if (!rx) { say(`unrequested: ${JSON.stringify(line.slice(0, 400))}`); return; }
+  if (!terminated) rx.unterminated++;
+  const brace = line.indexOf('{');
+  if (brace < 0) {
+    rx.texts.push(line);
+  } else {
+    let rec = null;
+    try { rec = JSON.parse(line.slice(brace)); } catch (e) { /* counted below */ }
+    const lacking = rec ? FIELDS.filter(f => !(f in rec)) : FIELDS;
+    if (!rec || lacking.length) {
+      rx.damaged.push(line);
+      if (rx.damaged.length <= 3) say(`damaged (${rec ? 'lacks ' + lacking.join(' ') : 'not JSON'}): ${JSON.stringify(line.slice(0, 600))}`);
+    } else {
+      records[rec.index] = line;
+      if (rx.want && !rx.want.has(rec.index)) rx.other++;
+      else if (rx.got.has(rec.index)) rx.repeats++;
+      else { rx.got.set(rec.index, line); rx.lastRecord = now(); }
+    }
+  }
+  rx.answers++;
+  rx.wake();
+}
+
+/* Sending */
+async function write(command) {
+  if (!ALLOWED.test(command)) throw new Error('Refusing to send ' + command);
+  if (!connected) throw new Error('Disconnected');
+  const bytes = new TextEncoder().encode(command + '\r\n');
+  let timer;
+  const limit = new Promise((_, no) => { timer = setTimeout(() => no(new Error('Write timed out: ' + command)), 6000); });
+  try {
+    await Promise.race([writeMode === 'with response' ? writeChar.writeValueWithResponse(bytes) : writeChar.writeValueWithoutResponse(bytes), limit]);
+  } finally { clearTimeout(timer); }
+}
+
+/* Send commands with at most `window` unanswered, until every wanted index
+   arrives or nothing is heard for QUIET_MS. With `firstAnswer`, any one
+   answer ends the wait, so a refusal does not cost a timeout. */
+async function ask(commands, { want = null, window = 1, firstAnswer = false } = {}) {
+  let wake = () => {};
+  clearTimeout(idleTimer);
+  buffer = '';
+  const r = rx = { want: want && new Set(want), got: new Map(), damaged: [], texts: [], answers: 0, other: 0, repeats: 0,
+    chunks: 0, bytes: 0, unterminated: 0, start: now(), first: null, lastRecord: null, activity: now(), wake: () => wake() };
+  const queue = [...commands];
+  let outstanding = 0, answered = 0;
+  try {
+    for (;;) {
+      if (stopping) throw new Error('Stopped');
+      if (!connected) throw new Error('Disconnected');
+      outstanding = Math.max(0, outstanding - (r.answers - answered));
+      answered = r.answers;
+      if (r.want && r.got.size === r.want.size) break;
+      if (firstAnswer && r.answers > r.other) break;
+      if (queue.length && outstanding < window) {
+        outstanding++;
+        await write(queue.shift());
+        r.activity = Math.max(r.activity, now());
+        continue;
+      }
+      const left = QUIET_MS - (now() - r.activity);
+      if (left <= 0) {
+        if (!queue.length) { r.timedOut = true; break; }
+        outstanding = 0;
+        r.activity = now();
+        continue;
+      }
+      await new Promise(go => { wake = go; setTimeout(go, Math.min(left + 1, 250)); });
+    }
+    r.ms = (r.lastRecord ?? now()) - r.start;
+    return r;
+  } finally { if (rx === r) rx = null; }
+}
+
+const single = i => ask([`;QM ${i},${i}`], { want: [i], firstAnswer: true });
+const range = (a, b) => Array.from({ length: b - a + 1 }, (_, k) => a + k);
+const median = a => [...a].sort((x, y) => x - y)[Math.floor(a.length / 2)];
+const pace = ms => {
+  const t = n => { const s = n * ms / 1000; return s < 90 ? `${s.toFixed(0)} s` : `${(s / 60).toFixed(1)} min`; };
+  return `${ms.toFixed(0)} ms per record (one day ${t(96)}, one week ${t(672)}, 3,640 records ${t(3640)})`;
+};
+function describe(r, wanted) {
+  const bits = [`${r.got.size} of ${wanted} records in ${(r.ms / 1000).toFixed(2)} s`];
+  if (r.got.size) bits.push(pace(r.ms / r.got.size));
+  if (r.first !== null) bits.push(`first data after ${(r.first - r.start).toFixed(0)} ms`);
+  bits.push(`${r.chunks} notifications, ${r.bytes} bytes`);
+  if (r.damaged.length) bits.push(`${r.damaged.length} damaged`);
+  if (r.repeats) bits.push(`${r.repeats} repeats`);
+  if (r.other) bits.push(`${r.other} with an index not asked for`);
+  if (r.unterminated) bits.push(`${r.unterminated} without \\r\\n`);
+  if (r.texts.length) bits.push(`other replies: ${r.texts.slice(0, 3).map(t => JSON.stringify(t)).join(' ')}`);
+  return bits.join('; ');
+}
+
+/* Connecting */
+async function choose(kind) {
+  const options = {
+    name: { filters: [{ namePrefix: 'MONTY' }, { namePrefix: 'Monty' }], optionalServices: [SERVICE] },
+    service: { filters: [{ services: [SERVICE] }] },
+    all: { acceptAllDevices: true, optionalServices: [SERVICE] },
+  }[kind];
+  try {
+    const picked = await navigator.bluetooth.requestDevice(options);
+    device?.removeEventListener('gattserverdisconnected', onGone);
+    device = picked;
+    device.addEventListener('gattserverdisconnected', onGone);
+    result(`Picker, by ${kind}`, `found "${device.name ?? '(no name)'}"`);
+  } catch (e) {
+    result(`Picker, by ${kind}`, `nothing chosen (${e.name}: ${e.message})`);
+    status('No device chosen. Try another button.', true);
+    return;
+  }
+  await open();
+}
+async function open() {
+  running = true; buttons();
+  status('Connecting…');
+  const t0 = now();
+  try {
+    const server = await device.gatt.connect();
+    const t1 = now();
+    const service = await server.getPrimaryService(SERVICE);
+    writeChar = await service.getCharacteristic(WRITE);
+    const notifyChar = await service.getCharacteristic(NOTIFY);
+    notifyChar.addEventListener('characteristicvaluechanged', onNotify);
+    await notifyChar.startNotifications();
+    const p = writeChar.properties;
+    writeMode = p.write ? 'with response' : 'without response';
+    connected = true;
+    result('Connection', `link ${(t1 - t0).toFixed(0)} ms, ready after ${(now() - t0).toFixed(0)} ms; write with response: ${p.write}, without response: ${p.writeWithoutResponse}`);
+    status(`Connected to ${device.name ?? 'device'}`);
+  } catch (e) {
+    result('Connection', `failed after ${(now() - t0).toFixed(0)} ms (${e.name}: ${e.message})`);
+    try { device.gatt.disconnect(); } catch (_) { /* already down */ }
+    status('Could not connect. Move closer and tap Reconnect.', true);
+  }
+  running = false; buttons();
+}
+function onGone() {
+  if (connected) {
+    say('DISCONNECTED by device or lost signal');
+    status('Disconnected. Tap Reconnect.', true);
+  }
+  connected = false;
+  rx?.wake();
+  buttons();
+}
+
+/* Tests */
+async function basics() {
+  let bounds = null;
+  for (const c of [';QV', ';QS', ';QP', ';QA']) {
+    const r = await ask([c], { firstAnswer: true });
+    const line = r.texts[0] ?? r.damaged[0] ?? [...r.got.values()][0];
+    result(c, line ? `${JSON.stringify(line)} (${r.unterminated ? 'no \\r\\n' : 'ends \\r\\n'})` : 'no reply');
+    if (c === ';QA' && line?.startsWith(';RA')) {
+      const n = line.slice(3).match(/\d+/g)?.map(Number);
+      if (n?.length >= 2 && n[1] >= n[0]) bounds = [n[0], n[1]];
+    }
+  }
+  if (!bounds) { bounds = EXPORT_RANGE; result('Index range', `not understood, using ${bounds.join(' to ')} from the earlier export`); }
+  return bounds;
+}
+async function singles(ids, label) {
+  const times = [], chunks = [];
+  let lost = 0, damaged = 0, refused = 0, sample = null;
+  const start = now();
+  for (const [n, i] of ids.entries()) {
+    status(`${label}: ${n + 1} of ${ids.length}`);
+    const r = await single(i);
+    if (r.got.size) { times.push(r.ms); chunks.push(r.chunks); sample ??= r.got.get(i); }
+    else if (r.damaged.length) damaged++;
+    else if (r.texts.length) { refused++; say(`index ${i}: ${JSON.stringify(r.texts[0])}`); }
+    else lost++;
+  }
+  if (sample) say(`sample record: ${sample}`);
+  result(label, `${times.length} of ${ids.length} arrived; ${damaged} damaged, ${refused} refused, ${lost} no reply; `
+    + (times.length ? `median ${median(times).toFixed(0)} ms, slowest ${Math.max(...times).toFixed(0)} ms, ${median(chunks)} notifications each; overall ${pace((now() - start) / ids.length)}` : 'nothing to time'));
+}
+async function batches(lo, hi) {
+  let works = false;
+  for (const size of [2, 10, 50, 200]) {
+    const b = hi, a = Math.max(lo, hi - size + 1), n = b - a + 1;
+    if (n < 2) break;
+    const before = { ...records };
+    status(`Batch of ${n}`);
+    const r = await ask([`;QM ${a},${b}`], { want: range(a, b) });
+    await sleep(300);
+    const both = [...r.got].filter(([i]) => before[i]);
+    const differ = both.filter(([i, line]) => before[i] !== line).length;
+    result(`Batch of ${n}`, describe(r, n) + (both.length ? `; ${both.length - differ} of ${both.length} identical to the same record fetched earlier` : ''));
+    if (r.got.size < 2) break;
+    works = true;
+    if (r.got.size < n) say(`batch missed: ${range(a, b).filter(i => !r.got.has(i)).slice(0, 60).join(' ')}`);
+  }
+  result('Batch verdict', works ? 'one request can return several records' : 'only one record or none came back, so batches do not work in this form');
+}
+async function overlapped(ids) {
+  status('Overlapped requests');
+  const r = await ask(ids.map(i => `;QM ${i},${i}`), { want: ids, window: 4 });
+  result('Overlapped, 4 at a time', describe(r, ids.length));
+}
+async function refetch(ids, label, lo, hi) {
+  const inRange = ids.filter(i => i >= lo && i <= hi);
+  const back = [], refused = [], silent = [], damaged = [];
+  const start = now();
+  let tried = 0;
+  for (const i of inRange) {
+    if (now() - start > MISSING_BUDGET_MS) break;
+    tried++;
+    status(`${label}: ${tried} of ${inRange.length}`);
+    let r = await single(i);
+    if (!r.got.size && !r.texts.length) r = await single(i);
+    if (r.got.size) back.push(i);
+    else if (r.texts.length) { refused.push(i); if (refused.length <= 3) say(`index ${i}: ${JSON.stringify(r.texts[0])}`); }
+    else (r.damaged.length ? damaged : silent).push(i);
+  }
+  result(label, `${back.length} of ${tried} came back complete; ${refused.length} refused, ${silent.length} no reply, ${damaged.length} damaged twice`
+    + (ids.length > inRange.length ? `; ${ids.length - inRange.length} no longer in the device's range` : '')
+    + (tried < inRange.length ? `; ${inRange.length - tried} not tried, time limit reached` : ''));
+  if (refused.length) say(`refused: ${refused.join(' ')}`);
+  if (silent.length) say(`no reply: ${silent.join(' ')}`);
+  if (damaged.length) say(`damaged: ${damaged.join(' ')}`);
+}
+async function runAll() {
+  running = true; stopping = false; buttons();
+  let lock = null;
+  try { lock = await navigator.wakeLock?.request('screen'); } catch (e) { say('no wake lock: ' + e.message); }
+  say('--- run started ' + new Date().toISOString() + ' ---');
+  try {
+    const [lo, hi] = await basics();
+    const twenty = range(Math.max(lo, hi - 19), hi);
+    const p = writeChar.properties;
+    if (p.write) { writeMode = 'with response'; await singles(twenty, 'One at a time, write with response'); }
+    if (p.writeWithoutResponse) { writeMode = 'without response'; await singles(twenty, 'One at a time, write without response'); }
+    if (p.write) writeMode = 'with response';
+    await batches(lo, hi);
+    await overlapped(twenty);
+    const r = await ask([`;QR ${hi}`], { firstAnswer: true });
+    result(`;QR ${hi}`, JSON.stringify([...r.got.values(), ...r.damaged, ...r.texts][0] ?? 'no reply'));
+    await refetch(PARTIAL, 'Incomplete records, asked again', lo, hi);
+    // One from each gap first, so an early stop still samples all of them.
+    const mid = GAPS.map(([a, b]) => Math.floor((a + b) / 2));
+    const rest = GAPS.flatMap(([a, b]) => range(a, b)).filter(i => !mid.includes(i));
+    await refetch([...mid, ...rest], 'Missing records, asked again', lo, hi);
+    status('Finished. Copy the log below.');
+    say('--- run finished ---');
+  } catch (e) {
+    result('Run ended early', e.message);
+    status(`${e.message}. ${connected ? 'You can run again.' : 'Tap Reconnect, then run again.'} The log so far is kept.`, true);
+  } finally {
+    say('notification sizes (bytes x count): ' + Object.entries(seenSizes).map(([k, v]) => `${k}x${v}`).join(' '));
+    say(`records held: ${Object.keys(records).length}`);
+    lock?.release().catch(() => {});
+    running = false; stopping = false; buttons(); persist();
+  }
+}
+
+/* Log handling */
+const logText = () => 'Monty device test\n' + navigator.userAgent + '\n\n'
+  + results.map(([k, v]) => `${k}: ${v}`).join('\n') + '\n\n' + log.join('\n') + '\n';
+function save(name, text, type) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type }));
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+$('copy').onclick = async () => {
+  try { await navigator.clipboard.writeText(logText()); $('copy').textContent = 'Copied'; }
+  catch (e) { $('copy').textContent = 'Copy failed, use Save'; }
+  setTimeout(() => { $('copy').textContent = 'Copy log'; }, 2000);
+};
+$('saveLog').onclick = () => save('monty-test-log.txt', logText(), 'text/plain');
+$('saveRecords').onclick = () => save('monty-test-records.json', JSON.stringify(records, null, 1), 'application/json');
+$('clear').onclick = () => { log = []; records = {}; results = []; $('log').textContent = ''; drawResults(); persist(); };
+$('byName').onclick = () => choose('name');
+$('byService').onclick = () => choose('service');
+$('byAll').onclick = () => choose('all');
+$('again').onclick = open;
+$('run').onclick = runAll;
+$('stop').onclick = () => { stopping = true; rx?.wake(); };
+document.addEventListener('visibilitychange', () => { if (running) say('page ' + document.visibilityState); });
+
+try {
+  const old = JSON.parse(localStorage.getItem(STORE));
+  if (old) { ({ log, records, results } = old); $('log').textContent = log.join('\n'); drawResults(); }
+} catch (e) { /* start empty */ }
+if (!navigator.bluetooth) status(isSecureContext ? 'This browser has no Web Bluetooth. Use Chrome on Android or a Mac.' : 'Web Bluetooth needs HTTPS, localhost or a local file.', true);
+buttons();
+}
+</script>
+</body>
+</html>
